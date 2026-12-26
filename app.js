@@ -808,10 +808,58 @@
     return true;
   }
 
-  function focusMathField(field) {
+  // Templates write their hints as \placeholder{i=1}. MathLive drops the
+  // content of an unnamed placeholder, so the hints never showed. Insert the
+  // hint as ordinary, editable content instead and remember the first one so
+  // it can be selected: typing then replaces it.
+  function prepareMathTemplate(latex) {
+    let firstHint = null;
+    const prepared = String(latex).replace(/\\placeholder\{([^{}]+)\}/g, (_, hint) => {
+      if (firstHint === null) firstHint = hint;
+      return hint;
+    });
+    return { latex: prepared, firstHint };
+  }
+
+  function normalizeLatexForCompare(value) {
+    return String(value || "").replace(/\s+/g, "").replace(/^\{(.*)\}$/, "$1");
+  }
+
+  function selectMathText(field, text, from = 0) {
+    if (!field || !text || typeof field.getValue !== "function") return false;
+    const target = normalizeLatexForCompare(text);
+    const last = Number(field.lastOffset);
+    if (!Number.isFinite(last) || last < 1) return false;
+
+    for (let start = Math.max(0, from); start < last; start += 1) {
+      for (let end = start + 1; end <= last; end += 1) {
+        let value = "";
+        try {
+          value = field.getValue(start, end, "latex");
+        } catch {
+          continue;
+        }
+        if (normalizeLatexForCompare(value) === target) {
+          try {
+            field.selection = { ranges: [[start, end]] };
+            return true;
+          } catch {
+            return false;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  function focusMathField(field, hint = null) {
     requestAnimationFrame(() => {
       activeMathField = field;
       field.focus();
+      if (hint && selectMathText(field, hint)) {
+        rememberMathContext(field);
+        return;
+      }
       rememberMathContext(field);
       if (typeof field.executeCommand === "function") {
         try {
@@ -863,7 +911,7 @@
     return field;
   }
 
-  function createInlineMath(latex = "\\placeholder{}") {
+  function createInlineMath(latex = "\\placeholder{}", hint = null) {
     const wrapper = document.createElement("span");
     wrapper.className = "inline-equation";
     wrapper.setAttribute("contenteditable", "false");
@@ -877,7 +925,7 @@
     wrapper.append(field);
     insertNodeAtSelection(wrapper);
     attachMathFieldListeners();
-    focusMathField(field);
+    focusMathField(field, hint);
     return field;
   }
 
@@ -901,21 +949,30 @@
 
   function insertLatex(latex) {
     const candidate = getMathTarget();
+    const { latex: prepared, firstHint } = prepareMathTemplate(latex);
 
     if (candidate && typeof candidate.insert === "function") {
       restoreMathContext(candidate);
-      candidate.insert(latex, {
+      let from = 0;
+      try {
+        const range = candidate.selection?.ranges?.[0];
+        if (range) from = Math.min(range[0], range[1]);
+      } catch {
+        from = 0;
+      }
+      candidate.insert(prepared, {
         insertionMode: "replaceSelection",
-        selectionMode: "placeholder"
+        selectionMode: firstHint ? "after" : "placeholder"
       });
       candidate.focus();
+      if (firstHint) selectMathText(candidate, firstHint, from);
       rememberMathContext(candidate);
       markDirty();
       scheduleDocumentRefresh(80);
       return;
     }
 
-    createInlineMath(latex);
+    createInlineMath(prepared, firstHint);
   }
 
   function convertBrowserFontSize(size) {
