@@ -121,7 +121,12 @@ self.addEventListener("install", (event) => {
   event.waitUntil(
     caches
       .open(CACHE_NAME)
-      .then((cache) => cache.addAll(PRECACHE))
+      // cache: "reload" bypasses the browser's HTTP cache. Without it a new
+      // service worker can precache an app.js that the browser fetched
+      // minutes earlier, and keep serving that stale file until the next deploy.
+      .then((cache) =>
+        cache.addAll(PRECACHE.map((url) => new Request(url, { cache: "reload" })))
+      )
       .then(() => self.skipWaiting())
   );
 });
