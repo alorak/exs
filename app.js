@@ -95,8 +95,31 @@
 
   function saveLocal() {
     const project = serializeProject();
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(project));
-    saveState.textContent = "Kaydedildi";
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(project));
+      saveState.textContent = "Kaydedildi";
+      return true;
+    } catch {
+      // Usually QuotaExceededError (large embedded images). Never claim the
+      // document was saved when the browser refused to store it.
+      saveState.textContent = "Kaydedilemedi";
+      showToast("Tarayıcı belleği dolu: değişiklikler yerel olarak kaydedilemedi. Belgeyi .exs olarak indirin.");
+      return false;
+    }
+  }
+
+  // MathLive keeps a math-field's current value in its own model and never
+  // writes it back to the element's light DOM. Copy the editor into an inert
+  // document (no custom element upgrade) and let the caller map every cloned
+  // math-field to its live counterpart.
+  function cloneEditorWithLiveMath(mapField) {
+    const doc = document.implementation.createHTMLDocument("");
+    const clone = doc.importNode(editor, true);
+    const liveFields = Array.from(editor.querySelectorAll("math-field"));
+    Array.from(clone.querySelectorAll("math-field")).forEach((field, index) => {
+      mapField(field, liveFields[index] || null);
+    });
+    return clone;
   }
 
   function serializeProject() {
@@ -105,7 +128,11 @@
       version: PROJECT_VERSION,
       title: titleInput.value.trim() || "Adsız bilimsel belge",
       updatedAt: new Date().toISOString(),
-      body: editor.innerHTML
+      body: cloneEditorWithLiveMath((field, live) => {
+        field.textContent = live ? getMathValue(live) : field.textContent;
+        field.removeAttribute("data-exs-bound");
+        field.removeAttribute("data-exs-keyboard-disabled");
+      }).innerHTML
     };
   }
 
@@ -138,7 +165,16 @@
     const walk = (node) => {
       Array.from(node.children).forEach((child) => {
         if (!allowedTags.has(child.tagName)) {
-          child.replaceWith(...Array.from(child.childNodes));
+          // Script-like containers are dropped entirely; any other unknown
+          // wrapper is unwrapped and its children are sanitized as well.
+          if (["SCRIPT", "STYLE", "TEMPLATE", "IFRAME", "OBJECT", "EMBED", "NOSCRIPT", "SVG", "MATH"].includes(child.tagName.toUpperCase())) {
+            child.remove();
+            return;
+          }
+          const wrapper = doc.createElement("div");
+          wrapper.append(...Array.from(child.childNodes));
+          walk(wrapper);
+          child.replaceWith(...Array.from(wrapper.childNodes));
           return;
         }
 
@@ -510,9 +546,8 @@
   }
 
   function updateStats() {
-    const clone = editor.cloneNode(true);
-    clone.querySelectorAll("math-field").forEach((field) => {
-      field.replaceWith(document.createTextNode(` ${getMathValue(field)} `));
+    const clone = cloneEditorWithLiveMath((field, live) => {
+      field.replaceWith(field.ownerDocument.createTextNode(` ${getMathValue(live)} `));
     });
     const text = clone.textContent.replace(/\s+/g, " ").trim();
     const words = text ? text.split(" ").filter(Boolean).length : 0;
@@ -527,17 +562,39 @@
     return field.textContent || "";
   }
 
-  function getMathMlValue(field) {
+  function getMathMlValue(field, display = false) {
     if (!field) return "";
     if (typeof field.getValue === "function") {
       try {
+        // MathLive returns the MathML content without the <math> root.
         const mathml = field.getValue("math-ml");
-        if (typeof mathml === "string" && mathml.includes("<math")) return mathml;
+        if (typeof mathml === "string" && mathml.trim()) {
+          if (mathml.trim().startsWith("<math")) return mathml;
+          const displayAttr = display ? ' display="block"' : "";
+          return `<math xmlns="http://www.w3.org/1998/Math/MathML"${displayAttr}>${mathml}</math>`;
+        }
       } catch {
         // Fall back to a plain LaTeX representation below.
       }
     }
-    return `<span class="latex-fallback">${escapeHtml(getMathValue(field))}</span>`;
+    return `<span class="latex-fallback">${escapeHtml(getExportLatex(field))}</span>`;
+  }
+
+  // LaTeX for files that leave EXS: MathLive-only macros (\differentialD,
+  // \exponentialE, ...) are expanded and empty template boxes become \square
+  // so the exported .tex compiles with amsmath/amssymb.
+  function getExportLatex(field) {
+    if (!field) return "";
+    let latex = "";
+    if (typeof field.getValue === "function") {
+      try {
+        latex = field.getValue("latex-expanded");
+      } catch {
+        latex = "";
+      }
+    }
+    if (!latex) latex = getMathValue(field);
+    return latex.replace(/\\placeholder(?:\[[^\]]*\])*\{\}/g, "\\square ");
   }
 
   function setMathValue(field, latex) {
@@ -610,6 +667,79 @@
     markDirty();
   }
 
+  function createEmptyParagraph() {
+    const paragraph = document.createElement("p");
+    paragraph.innerHTML = "<br>";
+    return paragraph;
+  }
+
+  // Block content (display equations, tables) must never end up inside a
+  // <p> or heading: the browser accepts it in the live DOM, but the HTML
+  // parser splits it apart when the saved document is loaded again. Split the
+  // surrounding text block at the caret instead and put the block between
+  // the two halves. Returns the element that follows the inserted block.
+  function insertBlockAtSelection(node) {
+    restoreSelection();
+    const selection = window.getSelection();
+    let range = selection?.rangeCount ? selection.getRangeAt(0) : null;
+    if (!range || !editor.contains(range.commonAncestorContainer)) {
+      editor.append(node);
+      const after = createEmptyParagraph();
+      node.after(after);
+      normalizeDocument();
+      markDirty();
+      return after;
+    }
+
+    range.deleteContents();
+    const start = range.startContainer;
+    const startElement = start.nodeType === Node.ELEMENT_NODE ? start : start.parentElement;
+    const textBlock = startElement?.closest("p, h1, h2, h3, blockquote");
+
+    let after = null;
+    if (textBlock && editor.contains(textBlock) && !textBlock.closest("td, th, li")) {
+      const tailRange = document.createRange();
+      tailRange.setStart(range.startContainer, range.startOffset);
+      tailRange.setEnd(textBlock, textBlock.childNodes.length);
+      const tail = tailRange.extractContents();
+
+      const tailNodes = Array.from(tail.childNodes);
+      if (nodesHaveVisibleContent(tailNodes)) {
+        after = textBlock.cloneNode(false);
+        after.append(tail);
+      } else {
+        after = createEmptyParagraph();
+      }
+
+      textBlock.after(node);
+      node.after(after);
+      if (!nodesHaveVisibleContent(Array.from(textBlock.childNodes))) textBlock.remove();
+    } else {
+      range.insertNode(node);
+      if (node.parentElement === editor) {
+        after = node.nextElementSibling;
+        if (!after || after.matches(".display-equation, table")) {
+          after = createEmptyParagraph();
+          node.after(after);
+        }
+      }
+    }
+
+    range = document.createRange();
+    if (after) {
+      range.setStart(after, 0);
+    } else {
+      range.setStartAfter(node);
+    }
+    range.collapse(true);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    savedRange = range.cloneRange();
+    normalizeDocument();
+    markDirty();
+    return after;
+  }
+
   function openEquationDialog(mode, existingField = null) {
     saveSelection();
     equationMode = mode;
@@ -673,11 +803,7 @@
       const number = document.createElement("span");
       number.className = "equation-number";
       wrapper.append(center, number);
-      insertNodeAtSelection(wrapper);
-
-      const paragraph = document.createElement("p");
-      paragraph.innerHTML = "<br>";
-      wrapper.after(paragraph);
+      insertBlockAtSelection(wrapper);
     }
     return true;
   }
@@ -768,13 +894,7 @@
     field.textContent = latex;
 
     const wrapper = buildDisplayEquationFromField(field);
-    insertNodeAtSelection(wrapper);
-
-    const paragraphAfter = document.createElement("p");
-    paragraphAfter.innerHTML = "<br>";
-    wrapper.after(paragraphAfter);
-
-    normalizeDocument();
+    insertBlockAtSelection(wrapper);
     focusMathField(field);
     return field;
   }
@@ -861,10 +981,7 @@
       tbody.append(tr);
     }
     table.append(tbody);
-    insertNodeAtSelection(table);
-    const paragraph = document.createElement("p");
-    paragraph.innerHTML = "<br>";
-    table.after(paragraph);
+    insertBlockAtSelection(table);
   }
 
   function clearTableResizeCursor() {
@@ -1272,8 +1389,10 @@
     const referenceCells = Array.from(row.cells);
     const newRow = document.createElement("tr");
 
+    // A row added below the header row is a body row, not another header.
     referenceCells.forEach((referenceCell) => {
-      newRow.append(createEmptyTableCell(referenceCell.tagName));
+      const tagName = direction === "below" && referenceCell.tagName === "TH" ? "TD" : referenceCell.tagName;
+      newRow.append(createEmptyTableCell(tagName));
     });
 
     if (direction === "above") row.before(newRow);
@@ -1463,9 +1582,7 @@
       img.src = String(reader.result);
       img.alt = file.name;
       insertNodeAtSelection(img);
-      const paragraph = document.createElement("p");
-      paragraph.innerHTML = "<br>";
-      img.after(paragraph);
+      if (img.parentElement === editor) img.after(createEmptyParagraph());
     };
     reader.readAsDataURL(file);
   }
@@ -1498,14 +1615,13 @@
   }
 
   function exportHtml() {
-    const clone = editor.cloneNode(true);
-
-    clone.querySelectorAll("math-field").forEach((field) => {
-      const replacement = document.createElement("span");
+    const clone = cloneEditorWithLiveMath((field, live) => {
+      const replacement = field.ownerDocument.createElement("span");
       replacement.className = "export-math";
-      replacement.innerHTML = getMathMlValue(field);
+      replacement.innerHTML = getMathMlValue(live, Boolean(field.closest(".display-equation")));
       field.replaceWith(replacement);
     });
+    clone.querySelectorAll("[contenteditable]").forEach((node) => node.removeAttribute("contenteditable"));
 
     const html = `<!doctype html>
 <html lang="tr">
@@ -1529,11 +1645,52 @@ ${clone.innerHTML}
   }
 
   function exportText() {
-    const clone = editor.cloneNode(true);
-    clone.querySelectorAll("math-field").forEach((field) => {
-      field.replaceWith(document.createTextNode(` $${getMathValue(field)}$ `));
+    const clone = cloneEditorWithLiveMath((field, live) => {
+      const display = Boolean(field.closest(".display-equation"));
+      const latex = getExportLatex(live);
+      field.replaceWith(field.ownerDocument.createTextNode(display ? `$$${latex}$$` : ` $${latex}$ `));
     });
-    download(`${safeBaseName()}.txt`, clone.innerText, "text/plain;charset=utf-8");
+    download(`${safeBaseName()}.txt`, nodeToPlainText(clone), "text/plain;charset=utf-8");
+  }
+
+  // innerText is unreliable on detached nodes (it degrades to textContent and
+  // loses every paragraph break), so build the plain text explicitly.
+  function nodeToPlainText(root) {
+    const blockTags = new Set(["P", "H1", "H2", "H3", "BLOCKQUOTE", "LI", "TR", "UL", "OL", "TABLE", "DIV"]);
+    const parts = [];
+    const walk = (node) => {
+      if (node.nodeType === Node.TEXT_NODE) {
+        parts.push((node.nodeValue || "").replace(/\s+/g, " "));
+        return;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      const tag = node.tagName.toUpperCase();
+      if (tag === "BR") {
+        parts.push("\n");
+        return;
+      }
+      if (tag === "IMG") {
+        parts.push(`[Görsel: ${node.getAttribute("alt") || "gömülü görsel"}]`);
+        return;
+      }
+      const isBlock = blockTags.has(tag) && !node.classList.contains("equation-center");
+      if (node.classList.contains("equation-number")) parts.push("  ");
+      if (isBlock) parts.push("\n");
+      if (tag === "LI") parts.push("- ");
+      Array.from(node.childNodes).forEach((child, index) => {
+        if ((tag === "TR") && index > 0 && child.nodeType === Node.ELEMENT_NODE) parts.push("\t");
+        walk(child);
+      });
+      if (isBlock) parts.push("\n");
+    };
+    Array.from(root.childNodes).forEach(walk);
+    return parts
+      .join("")
+      .split("\n")
+      .map((line) => line.replace(/[ ]{2,}/g, " ").trim())
+      .join("\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim() + "\n";
   }
 
   function exportLatex() {
@@ -1567,15 +1724,15 @@ ${body}
     if (node.nodeType !== Node.ELEMENT_NODE) return "";
 
     const tag = node.tagName.toLowerCase();
-    if (tag === "math-field") return getMathValue(node);
+    if (tag === "math-field") return getExportLatex(node);
     if (node.classList.contains("inline-equation")) {
       const field = node.querySelector("math-field");
-      return `$${getMathValue(field)}$`;
+      return `$${getExportLatex(field)}$`;
     }
     if (node.classList.contains("display-equation")) {
       const field = node.querySelector("math-field");
       const label = node.dataset.label ? `\\label{eq:${escapeLatexLabel(node.dataset.label)}}` : "";
-      return `\n\\begin{equation}\n${getMathValue(field)}${label}\n\\end{equation}\n\n`;
+      return `\n\\begin{equation}\n${getExportLatex(field)}${label}\n\\end{equation}\n\n`;
     }
 
     const inner = nodesToLatex(Array.from(node.childNodes));

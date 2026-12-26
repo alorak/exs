@@ -202,6 +202,7 @@ select:focus-visible,
 }
 
 .menu-bar select {
+  flex: 0 0 auto;
   border: 1px solid var(--line);
   background: #fff;
   border-radius: 6px;
